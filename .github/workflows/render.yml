@@ -1,4 +1,4 @@
-name: Render Snooze Broadcast
+name: Render Snooze Broadcast (Playwright Referer Fix)
 
 on:
   schedule:
@@ -16,6 +16,8 @@ jobs:
   render:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      TZ: America/Chicago
 
     steps:
       - name: Checkout repository
@@ -41,29 +43,36 @@ jobs:
         id: html
         run: |
           if [ -f "unbecoming-dark-cinema.html" ]; then
-            echo "path=$(pwd)/unbecoming-dark-cinema.html" >> "$GITHUB_OUTPUT"
+            echo "rel=unbecoming-dark-cinema.html" >> "$GITHUB_OUTPUT"
+            echo "dir=$(pwd)" >> "$GITHUB_OUTPUT"
           elif [ -f ".github/workflows/unbecoming-dark-cinema.html" ]; then
-            echo "path=$(pwd)/.github/workflows/unbecoming-dark-cinema.html" >> "$GITHUB_OUTPUT"
+            echo "rel=unbecoming-dark-cinema.html" >> "$GITHUB_OUTPUT"
+            echo "dir=$(pwd)/.github/workflows" >> "$GITHUB_OUTPUT"
           elif [ -f "index.html" ]; then
-            echo "path=$(pwd)/index.html" >> "$GITHUB_OUTPUT"
+            echo "rel=index.html" >> "$GITHUB_OUTPUT"
+            echo "dir=$(pwd)" >> "$GITHUB_OUTPUT"
           else
             echo "ERROR: No broadcast HTML file found."
             exit 1
           fi
 
-      - name: Record broadcast with Playwright
+      - name: Serve HTML locally and record with Playwright (Error 153 fix)
         env:
-          HTML_PATH: ${{ steps.html.outputs.path }}
+          HTML_REL: ${{ steps.html.outputs.rel }}
+          HTML_DIR: ${{ steps.html.outputs.dir }}
         run: |
           mkdir -p recordings
+          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$HTML_DIR" > http_server.log 2>&1 &
+          SERVER_PID=$!
+          sleep 2
+
           cat << 'EOF' > record.js
           const { chromium } = require('playwright');
-          const path = require('path');
 
           (async () => {
-            const htmlPath = process.env.HTML_PATH;
-            const fileUrl = 'file://' + path.resolve(htmlPath);
-            console.log('Opening:', fileUrl);
+            const targetUrl = 'http://127.0.0.1:8080/' + process.env.HTML_REL;
+            const referer = 'https://snoozeroku.pages.dev/';
+            console.log('Opening:', targetUrl, 'with Referer:', referer);
 
             const browser = await chromium.launch({
               headless: true,
@@ -81,20 +90,48 @@ jobs:
 
             const context = await browser.newContext({
               viewport: { width: 1280, height: 720 },
+              timezoneId: 'America/Chicago',
+              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+              extraHTTPHeaders: {
+                'Referer': referer
+              },
               recordVideo: {
                 dir: 'recordings',
                 size: { width: 1280, height: 720 }
               }
             });
 
+            // Force Referer & Origin on YouTube iframe/embed requests to clear Error 153
+            await context.route('**/*youtube*/**', async (route) => {
+              const headers = {
+                ...route.request().headers(),
+                'referer': referer
+              };
+              await route.continue({ headers });
+            });
+            await context.route('**/*youtube-nocookie*/**', async (route) => {
+              const headers = {
+                ...route.request().headers(),
+                'referer': referer
+              };
+              await route.continue({ headers });
+            });
+
             const page = await context.newPage();
-            await page.goto(fileUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+            await page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
 
-            // 5s warmup so fonts, CSS, and scene timers settle
-            await page.waitForTimeout(5000);
+            // Ensure iframe elements explicitly send strict-origin-when-cross-origin
+            await page.evaluate(() => {
+              document.querySelectorAll('iframe').forEach((el) => {
+                el.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+              });
+            }).catch(() => {});
 
-            // 60s broadcast capture
-            await page.waitForTimeout(60000);
+            // 8s warmup so fonts, timers, and embeds settle
+            await page.waitForTimeout(8000);
+
+            // 120s (2-minute) capture to clear past the first commercial break
+            await page.waitForTimeout(120000);
 
             await context.close();
             await browser.close();
@@ -104,7 +141,10 @@ jobs:
             process.exit(1);
           });
           EOF
+
           node record.js
+          kill $SERVER_PID || true
+
           WEBM=$(ls -t recordings/*.webm | head -n 1)
           if [ -z "$WEBM" ]; then
             echo "ERROR: No .webm recording produced."
@@ -113,7 +153,7 @@ jobs:
           echo "Recorded: $WEBM"
           cp "$WEBM" raw_capture.webm
 
-      - name: Encode Roku-certified output.mp4
+      - name: Encode Roku-certified output.mp4 (under 25 MiB)
         run: |
           ffmpeg -y \
             -i raw_capture.webm \
@@ -125,13 +165,13 @@ jobs:
             -pix_fmt yuv420p \
             -r 30 \
             -g 60 \
-            -b:v 2500k \
-            -maxrate 3000k \
-            -bufsize 6000k \
+            -b:v 1000k \
+            -maxrate 1200k \
+            -bufsize 2400k \
             -c:a aac \
             -ar 48000 \
             -ac 2 \
-            -b:a 128k \
+            -b:a 96k \
             -shortest \
             -movflags +faststart \
             output.mp4
@@ -143,16 +183,22 @@ jobs:
         with:
           tag_name: latest
           name: Latest Broadcast
-          body: Automated Roku-certified SNOOZE broadcast render.
+          body: Automated Roku-certified SNOOZE broadcast render (Playwright Error 153 Referer fix).
           files: output.mp4
           draft: false
           prerelease: false
 
       - name: Commit output.mp4 to main branch
         run: |
+          SIZE=$(stat -c%s output.mp4)
+          echo "output.mp4 bytes: $SIZE"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -f output.mp4
-          git commit -m "Update output.mp4 broadcast [skip ci]" || exit 0
-          git pull --rebase -X theirs origin main
-          git push origin main
+          if [ "$SIZE" -lt 25000000 ]; then
+            git add -f output.mp4
+            git commit -m "Update output.mp4 broadcast [skip ci]" || exit 0
+            git pull --rebase -X theirs origin main
+            git push origin main
+          else
+            echo "WARNING: output.mp4 exceeds Cloudflare Pages 25 MiB limit; served from GitHub Releases."
+          fi
