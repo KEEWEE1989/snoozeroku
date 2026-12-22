@@ -90,11 +90,14 @@ jobs:
           EOF
           node record.mjs
 
-      - name: Convert recording to Roku-safe H.264 MP4
+      - name: Convert recording to Roku-safe H.264 + AAC MP4
         run: |
           RAW_VIDEO=$(ls -t recordings/*.webm | head -n 1)
           echo "Converting $RAW_VIDEO -> output.mp4"
-          ffmpeg -y -i "$RAW_VIDEO" \
+          ffmpeg -y \
+            -i "$RAW_VIDEO" \
+            -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 \
+            -map 0:v:0 -map 1:a:0 \
             -c:v libx264 \
             -profile:v main \
             -level 4.0 \
@@ -105,8 +108,11 @@ jobs:
             -b:v 2500k \
             -maxrate 3000k \
             -bufsize 6000k \
+            -c:a aac \
+            -b:a 128k \
+            -ar 48000 \
+            -shortest \
             -movflags +faststart \
-            -an \
             output.mp4
           rm -rf recordings record.mjs package.json package-lock.json node_modules
           ls -lh output.mp4
