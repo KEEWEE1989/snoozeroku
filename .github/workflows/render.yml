@@ -1,4 +1,4 @@
-name: Render Snooze Broadcast for Roku
+name: Render Snooze Broadcast
 
 on:
   schedule:
@@ -15,7 +15,7 @@ concurrency:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -26,82 +26,102 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install Playwright Chromium and FFmpeg
+      - name: Install FFmpeg
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg
-          npm init -y > /dev/null 2>&1
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Install Playwright and Chromium
+        run: |
           npm install --no-save playwright
           npx playwright install chromium
           npx playwright install-deps chromium
 
-      - name: Record local HTML broadcast (60s)
+      - name: Locate broadcast HTML
+        id: html
         run: |
-          cat << 'EOF' > record.mjs
-          import { chromium } from 'playwright';
-          import fs from 'fs';
-          import path from 'path';
-          import { pathToFileURL } from 'url';
+          if [ -f "unbecoming-dark-cinema.html" ]; then
+            echo "path=$(pwd)/unbecoming-dark-cinema.html" >> "$GITHUB_OUTPUT"
+          elif [ -f ".github/workflows/unbecoming-dark-cinema.html" ]; then
+            echo "path=$(pwd)/.github/workflows/unbecoming-dark-cinema.html" >> "$GITHUB_OUTPUT"
+          elif [ -f "index.html" ]; then
+            echo "path=$(pwd)/index.html" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: No broadcast HTML file found."
+            exit 1
+          fi
 
-          fs.mkdirSync('recordings', { recursive: true });
+      - name: Record broadcast with Playwright
+        env:
+          HTML_PATH: ${{ steps.html.outputs.path }}
+        run: |
+          mkdir -p recordings
+          cat << 'EOF' > record.js
+          const { chromium } = require('playwright');
+          const path = require('path');
 
-          const candidates = [
-            'unbecoming-dark-cinema.html',
-            '.github/workflows/unbecoming-dark-cinema.html',
-            'index.html'
-          ];
-          const found = candidates.find(f => fs.existsSync(path.resolve(f)));
-          if (!found) {
-            throw new Error(`Could not find HTML file in: ${candidates.join(', ')}`);
-          }
-          const htmlPath = path.resolve(found);
-          console.log('Recording:', htmlPath, 'Size:', fs.statSync(htmlPath).size, 'bytes');
-          const targetUrl = pathToFileURL(htmlPath).href;
+          (async () => {
+            const htmlPath = process.env.HTML_PATH;
+            const fileUrl = 'file://' + path.resolve(htmlPath);
+            console.log('Opening:', fileUrl);
 
-          const browser = await chromium.launch({
-            headless: true,
-            args: [
-              '--no-sandbox',
-              '--disable-setuid-sandbox',
-              '--autoplay-policy=no-user-gesture-required',
-              '--disable-dev-shm-usage'
-            ]
+            const browser = await chromium.launch({
+              headless: true,
+              args: [
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--autoplay-policy=no-user-gesture-required',
+                '--use-gl=angle',
+                '--use-angle=swiftshader',
+                '--enable-webgl',
+                '--ignore-gpu-blocklist'
+              ]
+            });
+
+            const context = await browser.newContext({
+              viewport: { width: 1280, height: 720 },
+              recordVideo: {
+                dir: 'recordings',
+                size: { width: 1280, height: 720 }
+              }
+            });
+
+            const page = await context.newPage();
+            await page.goto(fileUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+
+            // 5s warmup so fonts, CSS, and scene timers settle
+            await page.waitForTimeout(5000);
+
+            // 60s broadcast capture
+            await page.waitForTimeout(60000);
+
+            await context.close();
+            await browser.close();
+            console.log('Recording complete.');
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
           });
-
-          const context = await browser.newContext({
-            viewport: { width: 1280, height: 720 },
-            recordVideo: {
-              dir: 'recordings',
-              size: { width: 1280, height: 720 }
-            }
-          });
-
-          const page = await context.newPage();
-          await page.goto(targetUrl, {
-            waitUntil: 'domcontentloaded',
-            timeout: 60000
-          });
-
-          await page.waitForTimeout(5000);
-          await page.waitForTimeout(60000);
-
-          await context.close();
-          await browser.close();
           EOF
-          node record.mjs
+          node record.js
+          WEBM=$(ls -t recordings/*.webm | head -n 1)
+          if [ -z "$WEBM" ]; then
+            echo "ERROR: No .webm recording produced."
+            exit 1
+          fi
+          echo "Recorded: $WEBM"
+          cp "$WEBM" raw_capture.webm
 
-      - name: Convert recording to Roku-safe H.264 + AAC MP4
+      - name: Encode Roku-certified output.mp4
         run: |
-          RAW_VIDEO=$(ls -t recordings/*.webm | head -n 1)
-          echo "Converting $RAW_VIDEO -> output.mp4"
           ffmpeg -y \
-            -i "$RAW_VIDEO" \
+            -i raw_capture.webm \
             -f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000 \
             -map 0:v:0 -map 1:a:0 \
             -c:v libx264 \
             -profile:v main \
-            -level 4.0 \
-            -preset fast \
+            -level:v 4.0 \
             -pix_fmt yuv420p \
             -r 30 \
             -g 60 \
@@ -109,29 +129,30 @@ jobs:
             -maxrate 3000k \
             -bufsize 6000k \
             -c:a aac \
-            -b:a 128k \
             -ar 48000 \
+            -ac 2 \
+            -b:a 128k \
             -shortest \
             -movflags +faststart \
             output.mp4
-          rm -rf recordings record.mjs package.json package-lock.json node_modules
+          ffprobe -v error -show_format -show_streams output.mp4
           ls -lh output.mp4
 
       - name: Publish output.mp4 to latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Latest Snooze Broadcast
+          name: Latest Broadcast
+          body: Automated Roku-certified SNOOZE broadcast render.
           files: output.mp4
-          make_latest: "true"
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          draft: false
+          prerelease: false
 
       - name: Commit output.mp4 to main branch
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -f output.mp4
-          git commit -m "chore: update output.mp4 broadcast" || echo "No changes to commit"
-          git pull --rebase --autostash origin main
+          git commit -m "Update output.mp4 broadcast [skip ci]" || exit 0
+          git pull --rebase -X theirs origin main
           git push origin main
