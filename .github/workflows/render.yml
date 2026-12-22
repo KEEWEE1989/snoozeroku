@@ -1,0 +1,131 @@
+name: Render Snooze Broadcast for Roku
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: snooze-render
+  cancel-in-progress: true
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Playwright Chromium and FFmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          npm init -y > /dev/null 2>&1
+          npm install --no-save playwright
+          npx playwright install chromium
+          npx playwright install-deps chromium
+
+      - name: Record local HTML broadcast (60s)
+        run: |
+          cat << 'EOF' > record.mjs
+          import { chromium } from 'playwright';
+          import fs from 'fs';
+          import path from 'path';
+          import { pathToFileURL } from 'url';
+
+          fs.mkdirSync('recordings', { recursive: true });
+
+          const candidates = [
+            'unbecoming-dark-cinema.html',
+            '.github/workflows/unbecoming-dark-cinema.html',
+            'index.html'
+          ];
+          const found = candidates.find(f => fs.existsSync(path.resolve(f)));
+          if (!found) {
+            throw new Error(`Could not find HTML file in: ${candidates.join(', ')}`);
+          }
+          const htmlPath = path.resolve(found);
+          console.log('Recording:', htmlPath, 'Size:', fs.statSync(htmlPath).size, 'bytes');
+          const targetUrl = pathToFileURL(htmlPath).href;
+
+          const browser = await chromium.launch({
+            headless: true,
+            args: [
+              '--no-sandbox',
+              '--disable-setuid-sandbox',
+              '--autoplay-policy=no-user-gesture-required',
+              '--disable-dev-shm-usage'
+            ]
+          });
+
+          const context = await browser.newContext({
+            viewport: { width: 1280, height: 720 },
+            recordVideo: {
+              dir: 'recordings',
+              size: { width: 1280, height: 720 }
+            }
+          });
+
+          const page = await context.newPage();
+          await page.goto(targetUrl, {
+            waitUntil: 'domcontentloaded',
+            timeout: 60000
+          });
+
+          await page.waitForTimeout(5000);
+          await page.waitForTimeout(60000);
+
+          await context.close();
+          await browser.close();
+          EOF
+          node record.mjs
+
+      - name: Convert recording to Roku-safe H.264 MP4
+        run: |
+          RAW_VIDEO=$(ls -t recordings/*.webm | head -n 1)
+          echo "Converting $RAW_VIDEO -> output.mp4"
+          ffmpeg -y -i "$RAW_VIDEO" \
+            -c:v libx264 \
+            -profile:v main \
+            -level 4.0 \
+            -preset fast \
+            -pix_fmt yuv420p \
+            -r 30 \
+            -g 60 \
+            -b:v 2500k \
+            -maxrate 3000k \
+            -bufsize 6000k \
+            -movflags +faststart \
+            -an \
+            output.mp4
+          rm -rf recordings record.mjs package.json package-lock.json node_modules
+          ls -lh output.mp4
+
+      - name: Publish output.mp4 to latest GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Snooze Broadcast
+          files: output.mp4
+          make_latest: "true"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Commit output.mp4 to main branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f output.mp4
+          git commit -m "chore: update output.mp4 broadcast" || echo "No changes to commit"
+          git pull --rebase --autostash origin main
+          git push origin main
